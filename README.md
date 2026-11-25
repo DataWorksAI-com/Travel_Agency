@@ -267,7 +267,7 @@ Flights currently uses a dictionary-style sub-agent specification, and the Orche
 
 ### Transport Status
 
-The current reduced system runs agents locally through Python integration. A SLIM/A2A transport shape has been designed, but the agents are not currently deployed as separately running A2A services. Local function-based integration is what runs today.
+The default integration calls Python functions in one process. Destination, Flights, and Money & Customs can each run as a separate service over A2A 1.0 JSON-RPC.
 
 ---
 
@@ -473,6 +473,28 @@ From the project root, after dependencies and environment variables are configur
 chainlit run app.py -w
 ```
 
+### Optional: Run the three travel agents over A2A
+
+Install `requirements.txt` in the project environment. Start each service in its own VS Code terminal from the repository root.
+
+```powershell
+.\.venv\Scripts\python.exe -m agent_a2a flights
+.\.venv\Scripts\python.exe -m agent_a2a destination
+.\.venv\Scripts\python.exe -m agent_a2a money_customs
+```
+
+```powershell
+# In the UI terminal, route the three slots to their services
+$env:TRAVEL_FLIGHTS_A2A_URL = "http://127.0.0.1:8003/"
+$env:TRAVEL_DESTINATION_A2A_URL = "http://127.0.0.1:8005/"
+$env:TRAVEL_MONEY_CUSTOMS_A2A_URL = "http://127.0.0.1:8006/"
+$env:TRAVEL_UI_ENABLED_AGENTS = "destination,flights,money_customs"
+$env:TRAVEL_UI_AGENTS = "destination=real,flights=real,money_customs=real"
+.\.venv\Scripts\python.exe -m chainlit run app.py --host 127.0.0.1 --port 8004
+```
+
+The UI labels successful calls as **A2A service** and shows transport failures in the corresponding step. All three services bind to loopback and load the project `.env`. Put `TRAVEL_LLM_PROVIDER=local` and the local model settings there to use the same local model in all three processes. Flights needs `TRAVELPAYOUTS_TOKEN` for provider fares.
+
 Additional setup and UI instructions are documented in:
 
 ```text
@@ -513,7 +535,7 @@ This supports independent sub-agent development and improves demo reliability.
 
 - The current integration primarily uses plain-text task/response contracts.
 - Flights still uses a compatibility adapter for its current sub-agent specification.
-- SLIM/A2A transport is designed but not currently used for the local demo.
+- Destination, Flights, and Money & Customs support optional A2A JSON-RPC on loopback. SLIM deployment is a separate design.
 - External API availability and API-key configuration can affect individual agent responses.
 
 ---

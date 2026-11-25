@@ -14,6 +14,9 @@ anyway (same policy as Budget and Restaurants).
 """
 
 import os
+import re
+from math import isfinite
+from agent_result import AgentResult, Status, tool_payload
 
 # ---------------------------------------------------------------------------
 # API KEY -- set directly here for local testing.
@@ -21,10 +24,12 @@ import os
 # For shared/repo use, prefer setting this via a real .env file instead
 # (see .env.example) and python-dotenv, rather than hardcoding it here.
 # ---------------------------------------------------------------------------
-os.environ.setdefault("COHERE_API_KEY", "REALKEYGOESHERE")
+from dotenv import load_dotenv
+
+load_dotenv()
 
 from langchain_cohere import ChatCohere
-from deepagents import create_deep_agent
+from local_llm import create_travel_agent, local_enabled, local_model
 
 from money_tools import get_exchange_rate, search_money_customs, get_income_context, get_comparative_context
 
@@ -99,8 +104,8 @@ def build_agent():
     """Construct and return the Money & Customs deep agent, ready to invoke."""
     global _AGENT
     if _AGENT is None:
-        llm = ChatCohere(model=MODEL)
-        _AGENT = create_deep_agent(
+        llm = local_model() if local_enabled() else ChatCohere(model=MODEL)
+        _AGENT = create_travel_agent(
             model=llm,
             tools=[get_exchange_rate, search_money_customs, get_income_context, get_comparative_context],
             system_prompt=SYSTEM_PROMPT,
@@ -209,6 +214,79 @@ def answer_with_trace(task: str) -> dict:
 
     result = _invoke(task)
     return {"message": _final_text(result), "steps": _extract_tool_steps(result)}
+
+
+def answer_with_status(task: str) -> AgentResult:
+    """Render requested fields from actual tool results."""
+    return _format_money_result(task, answer_with_trace(task)["steps"])
+
+
+def _format_money_result(task: str, steps: list) -> AgentResult:
+    fields = {}
+    lines = []
+    outputs = {}
+    for step in steps:
+        data = tool_payload(step["output"])
+        if data:
+            outputs[step["tool"]] = data
+
+    rate = outputs.get("get_exchange_rate", {})
+    wants_rate = rate or re.search(r"\b(?:exchange rates?|currency|convert)\b|汇率|换汇|货币", task, re.I)
+    if wants_rate:
+        amount = rate.get("rate")
+        if (
+            rate.get("found") is True and isinstance(amount, (int, float))
+            and not isinstance(amount, bool) and isfinite(amount) and amount > 0
+            and rate.get("from") and rate.get("to")
+        ):
+            fields["exchange_rate"] = Status.OK
+            as_of = rate.get("date") or "date unavailable"
+            lines.append(f"**Exchange rate:** 1 {rate['from']} = {amount} {rate['to']} (Frankfurter, {as_of}).")
+        elif rate.get("status") == Status.UPSTREAM_ERROR:
+            fields["exchange_rate"] = Status.UPSTREAM_ERROR
+            lines.append("**Exchange rate:** The rate provider is temporarily unavailable.")
+        else:
+            fields["exchange_rate"] = Status.NO_DATA
+            lines.append("**Exchange rate:** No verified rate was returned for the requested currencies.")
+
+    comparison = outputs.get("get_comparative_context", {})
+    customs = outputs.get("search_money_customs") or comparison.get("destination_customs") or {}
+    if customs or re.search(r"\b(?:tipping|tip|haggling|customs)\b|小费|议价|习俗", task, re.I):
+        country = customs.get("country") or "the destination"
+        if customs.get("found") is True:
+            notes = [customs[field] for field in ("general_note", "haggling_note") if customs.get(field)]
+            notes.extend(
+                f"{service.replace('_', ' ').capitalize()}: {note}"
+                for service, note in (customs.get("by_service") or {}).items()
+            )
+            if notes:
+                fields["local_customs"] = Status.OK
+                lines.append(f"**Local money customs ({country}):** " + " ".join(notes))
+        if "local_customs" not in fields:
+            fields["local_customs"] = Status.NO_DATA
+            lines.append(f"**Local money customs:** No verified tipping or bargaining information for {country}.")
+
+    income = outputs.get("get_income_context") or comparison.get("destination_income_context") or {}
+    if income or re.search(r"\b(?:price scale|income context|cost of living)\b", task, re.I):
+        if income.get("found") is True and income.get("gni_per_capita_usd") is not None:
+            fields["income_context"] = Status.OK
+            lines.append(
+                f"**Income context ({income.get('country', 'destination')}):** "
+                f"USD {income['gni_per_capita_usd']:,} GNI per capita (World Bank, {income.get('year')})."
+            )
+        else:
+            fields["income_context"] = Status.NO_DATA
+            lines.append("**Income context:** No verified figure was returned.")
+
+    if not lines:
+        return AgentResult("Please specify the currencies or the destination's money customs you want to look up.", Status.NEEDS_INPUT)
+    if all(value == Status.OK for value in fields.values()):
+        status = Status.OK
+    elif Status.OK in fields.values():
+        status = Status.PARTIAL
+    else:
+        status = Status.UPSTREAM_ERROR if Status.UPSTREAM_ERROR in fields.values() else Status.NO_DATA
+    return AgentResult("\n\n".join(lines), status, fields)
 
 
 if __name__ == "__main__":

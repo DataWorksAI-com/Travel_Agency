@@ -48,6 +48,7 @@ import sys
 import time
 import traceback
 from pathlib import Path
+from agent_result import AgentResult, Status
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -219,6 +220,8 @@ def _looks_like_error(reply) -> bool:
     subagent_client.py:98       -> "[subagent error] ..."
     subagent_client.py:182      -> "[subagent unreachable over SLIM] ..."
     """
+    if isinstance(reply, AgentResult):
+        return reply.status == Status.UNAVAILABLE
     if not isinstance(reply, str) or not reply.strip():
         return True
     head = reply.lstrip()[:160]
@@ -294,12 +297,13 @@ class SeamClient:
                 # contract still must not take the whole run down.
                 self._log_failure(f"call raised: {type(exc).__name__}: {exc}")
                 effective = FAILED
-                reply = _failure_reply(self.slot, f"{type(exc).__name__}: {exc}")
+                reply = AgentResult(_failure_reply(self.slot, f"{type(exc).__name__}: {exc}"), Status.UNAVAILABLE)
             else:
                 if _looks_like_error(raw):
                     cause = _extract_cause(raw)
                     self._log_failure(cause)
-                    effective, reply = FAILED, _failure_reply(self.slot, cause)
+                    effective = FAILED
+                    reply = AgentResult(_failure_reply(self.slot, cause), Status.UNAVAILABLE)
                 else:
                     effective, reply = REAL, raw
 

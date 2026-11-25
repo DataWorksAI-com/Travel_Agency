@@ -99,16 +99,16 @@ def get_exchange_rate(from_currency: str, to_currency: str) -> dict:
         rate = data["rates"].get(to)
         if rate is None:
             return {"from": frm, "to": to, "rate": None, "date": None,
-                     "found": False, "error": f"No rate found for {frm} to {to}.",
+                     "found": False, "status": "no_data", "error": f"No rate found for {frm} to {to}.",
                      "match_score": None}
         return {"from": frm, "to": to, "rate": rate, "date": data.get("date"),
-                 "found": True, "error": None, "match_score": None}
+                 "found": True, "status": "ok", "error": None, "match_score": None}
     except requests.exceptions.RequestException as exc:
         return {"from": frm, "to": to, "rate": None, "date": None,
-                 "found": False, "error": str(exc), "match_score": None}
+                 "found": False, "status": "upstream_error", "error": str(exc), "match_score": None}
     except (KeyError, ValueError):
         return {"from": frm, "to": to, "rate": None, "date": None,
-                 "found": False, "error": "Unexpected response format from provider.",
+                 "found": False, "status": "upstream_error", "error": "Unexpected response format from provider.",
                  "match_score": None}
 
 

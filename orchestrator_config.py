@@ -14,7 +14,8 @@ import os
 import sys
 from pathlib import Path
 
-from subagent_client import DEFAULT_MAX_TOKENS, LocalFunctionClient
+from subagent_client import DEFAULT_MAX_TOKENS, LocalFunctionClient, SubagentClient
+from agent_result import AgentResult, Status
 
 REPO_ROOT = Path(__file__).resolve().parent
 
@@ -25,8 +26,8 @@ def _build_destination_client() -> LocalFunctionClient:
     # import it under the team-standard name (PRs #15/#16). The
     # destination_recommender vs destination_recommender_alice split that
     # made this uncertain is resolved -- both are merged into main.
-    from destination_agent import answer
-    return LocalFunctionClient(answer)
+    from destination_agent.destination_agent import answer_with_status
+    return LocalFunctionClient(answer_with_status)
 
 
 def _build_flights_client() -> LocalFunctionClient:
@@ -43,7 +44,11 @@ def _build_flights_client() -> LocalFunctionClient:
     # output ceiling, which from_dict_spec caps for every slot
     # (subagent_client.DEFAULT_MAX_TOKENS) rather than each agent capping
     # itself.
-    from flights_agent import flights_subagent
+    from flights_agent import flights_subagent, TP_TOKEN
+    if not TP_TOKEN:
+        return LocalFunctionClient(lambda task: AgentResult(
+            "Flight-price authentication is missing. Configure TRAVELPAYOUTS_TOKEN.", Status.AUTH_ERROR
+        ))
     return LocalFunctionClient.from_dict_spec(
         flights_subagent, model="openrouter:openai/gpt-4o-mini"
     )
@@ -171,8 +176,11 @@ def _build_money_customs_client() -> LocalFunctionClient:
     # Still worth knowing, because there is no conflict marker either way: if
     # this slot ever starts reporting found for a country it holds no data for,
     # look at this line first.
-    from money_customs_agent import answer
-    return LocalFunctionClient(answer)
+    money_dir = REPO_ROOT / "money&customs_agent"
+    if str(money_dir) not in sys.path:
+        sys.path.insert(0, str(money_dir))
+    from money_customs_agent import answer_with_status
+    return LocalFunctionClient(answer_with_status)
 
 
 # ---------------------------------------------------------------------------
@@ -195,8 +203,36 @@ _BUILDERS = {
 _clients_cache = {}
 
 
-def get_client(name: str) -> LocalFunctionClient:
-    """Get (and lazily build) the client for one subagent by name."""
+def slot_enabled(name: str) -> bool:
+    configured = os.getenv("TRAVEL_UI_ENABLED_AGENTS", "").strip()
+    return not configured or name in {slot.strip().lower() for slot in configured.split(",")}
+
+
+_A2A_URL_SETTINGS = {
+    "flights": "TRAVEL_FLIGHTS_A2A_URL",
+    "destination": "TRAVEL_DESTINATION_A2A_URL",
+    "money_customs": "TRAVEL_MONEY_CUSTOMS_A2A_URL",
+}
+
+
+def a2a_url(name: str) -> str:
+    setting = _A2A_URL_SETTINGS.get(name)
+    return os.getenv(setting, "").strip() if setting else ""
+
+
+def get_client(name: str) -> SubagentClient:
+    """Select the configured transport for this slot."""
+    if url := a2a_url(name):
+        from a2a_transport import A2ASubagentClient
+        from local_llm import local_enabled
+
+        timeout = float(os.getenv("TRAVEL_LOCAL_TIMEOUT", "180")) if local_enabled() else 60
+        return A2ASubagentClient(url, timeout=timeout)
+    return get_local_client(name)
+
+
+def get_local_client(name: str) -> SubagentClient:
+    """Get the in-process implementation, including when serving it over A2A."""
     if name not in _clients_cache:
         try:
             _clients_cache[name] = _BUILDERS[name]()

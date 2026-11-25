@@ -1,5 +1,9 @@
 from dotenv import load_dotenv
-from deepagents import create_deep_agent
+import os
+import json
+import re
+from agent_result import AgentResult, Status, tool_payload
+from local_llm import create_travel_agent, local_enabled, local_model
 from langchain_anthropic import ChatAnthropic
 from langchain_core.tools import tool
 from destination_agent.geoapify_data import get_or_build_destination_profile
@@ -32,6 +36,10 @@ def get_destination_info(destination_name: str) -> str:
             The destination name,
             for example Tokyo, Aruba, Barbados, or Fiji.
     """
+
+    if os.getenv("TRAVEL_STANDALONE") == "1" and not os.getenv("GEOAPIFY_API_KEY"):
+        from desktop.bundled_data import destination_info
+        return destination_info(destination_name)
 
     # STEP 1: RESOLVE THE DESTINATION
 
@@ -245,6 +253,9 @@ def search_destinations(
     ):
         return candidates
 
+    if os.getenv("TRAVEL_STANDALONE") == "1" and not os.getenv("GEOAPIFY_API_KEY"):
+        return {"candidates": candidates, "retrieval_note": "No strong match in the bundled corpus." if candidates and candidates[0].get("retrieval_confidence") == "low" else None, "source_note": "Bundled destination snapshot; live Geoapify enrichment is not configured."}
+
     # Record how well-evidenced the retrieval was.
     #
     # This used to be `candidates[0]["match_score"] < 0.30`, but a raw cosine
@@ -343,7 +354,7 @@ def search_destinations(
 # LLM MODEL
 # --------------------------------------------------------
 
-model = ChatAnthropic(
+model = local_model() if local_enabled() else ChatAnthropic(
     model="claude-haiku-4-5",
     temperature=0
 )
@@ -352,7 +363,7 @@ model = ChatAnthropic(
 # DESTINATION EXPERT AGENT
 # --------------------------------------------------------
 
-agent = create_deep_agent(
+agent = create_travel_agent(
     model=model,
     tools=[
     get_destination_info,
@@ -372,6 +383,13 @@ agent = create_deep_agent(
     - Use get_destination_info.
     - Provide concise destination information using only the tool output.
     - Include available travel features, climate information, and public holidays.
+    - If the tool returns general_guidance with verified=false, present it as
+      general guidance from the local model, explicitly unverified and not
+      current travel data. Preserve any clarification question. Do not fill
+      climate or holiday fields that the tool did not supply. Do not describe
+      model guidance as retrieved evidence or add it to the shared corpus.
+    - After get_destination_info reports missing coverage or supplies general
+      guidance, answer without repeating the lookup or searching preferences.
     Do not treat every mention of a city as a Destination Agent request.
     For example, if the user's intent is "Find me a flight to Paris", Paris is already selected and destination recommendation is not needed.
 
@@ -457,7 +475,82 @@ agent = create_deep_agent(
 # DESTINATION AGENT RUNNER
 # --------------------------------------------------------
 
-def run_destination_agent(user_query: str) -> str:
+def _format_destination_result(result: dict) -> AgentResult:
+    messages = result["messages"]
+    searches = [
+        tool_payload(message.content) for message in messages
+        if getattr(message, "name", None) == "search_destinations"
+    ]
+    lookups = [
+        message.content for message in messages if getattr(message, "name", None) == "get_destination_info"
+    ]
+    search = next((payload for payload in reversed(searches) if payload), {})
+    candidates = [
+        item for item in search.get("candidates") or []
+        if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"].strip()
+    ]
+    recommendation = bool(searches)
+    if recommendation and (not candidates or search.get("retrieval_note")):
+        names = ", ".join(dict.fromkeys(item["name"] for item in candidates[:2]))
+        options = f"\nClosest retrieved options: {names}" if names else ""
+        return AgentResult(
+            "No strong destination match was found for those preferences."
+            + options + "\n\nQuestion: Which preference should I prioritize?",
+            Status.NEEDS_INPUT, {"destination": Status.NO_DATA},
+        )
+
+    # Keep the model's preference ranking only when it names a retrieved candidate.
+    final_text = messages[-1].content
+    selected = None
+    if candidates:
+        choice = re.search(r"(?im)^\s*\**Recommended Destination\**:\s*([^\r\n]+)", final_text) if isinstance(final_text, str) else None
+        name = choice[1].strip(" *.`").casefold() if choice else ""
+        selected = next((item for item in candidates if item["name"].casefold() == name), candidates[0])
+
+    profile = {}
+    for lookup in reversed(lookups):
+        if not isinstance(lookup, str):
+            continue
+        fields = dict(line.split(": ", 1) for line in lookup.splitlines() if ": " in line)
+        name = fields.get("Destination")
+        if name and (not selected or name.casefold() == selected["name"].casefold()):
+            profile = fields
+            break
+
+    name = selected["name"] if selected else profile.get("Destination")
+    if not name:
+        return AgentResult("No verified destination profile was returned for that request.", Status.NO_DATA, {"destination": Status.NO_DATA})
+
+    title = "Recommended Destination" if selected else "Destination"
+    lines = [f"{title}: {name}"]
+    fields = {"destination": Status.OK}
+    features = profile.get("Travel Features")
+    if not features and selected:
+        features = ", ".join(selected.get("travel_features") or [])
+    climate = "; ".join(
+        f"{label}: {profile[label]}" for label in ("Best Months", "Avoid Months", "Climate Note") if profile.get(label)
+    )
+    holidays = profile.get("Public Holidays", "")
+    if holidays.casefold().startswith(("unavailable", "none returned")):
+        holidays = ""
+    if holidays:
+        holidays = "; ".join(dict.fromkeys(holidays.split("; ")))
+    for key, label, value in (
+        ("travel_features", "Travel Features", features),
+        ("climate", "Climate", climate),
+        ("public_holidays", "Public Holidays", holidays),
+    ):
+        fields[key] = Status.OK if value else Status.NO_DATA
+        lines.append(f"{label}: {value or 'No verified information available.'}")
+    if selected:
+        alternatives = list(dict.fromkeys(item["name"] for item in candidates if item["name"] != name))[:2]
+        if alternatives:
+            lines.append("Alternatives Considered: " + ", ".join(alternatives))
+    status = Status.OK if all(value == Status.OK for value in fields.values()) else Status.PARTIAL
+    return AgentResult("\n".join(lines), status, fields)
+
+
+def run_destination_agent(user_query: str, *, structured: bool = False) -> str:
     """
     Run the Destination Expert Agent.
 
@@ -468,6 +561,29 @@ def run_destination_agent(user_query: str) -> str:
     Returns:
         The final text response generated by the Destination Agent.
     """
+
+    # Named-place introductions need one lookup, not an autonomous tool
+    # selection loop. This also handles a bare name such as "Colorado".
+    place = user_query.strip().rstrip(".!?")
+    for prefix in ("tell me about ", "information about ", "describe "):
+        if place.lower().startswith(prefix):
+            place = place[len(prefix):].strip()
+            break
+    is_place = (
+        0 < len(place.split()) <= 4
+        and all(char.isalpha() or char in " '-" for char in place)
+        and not set(place.lower().split()).intersection(
+            {"plan", "trip", "flight", "budget", "travel", "recommend", "want", "find", "help"}
+        )
+    )
+    if local_enabled() and os.getenv("TRAVEL_STANDALONE") == "1" and is_place:
+        payload = json.loads(get_destination_info.invoke({"destination_name": place}))
+        if payload.get("general_guidance"):
+            return payload["general_guidance"] + (
+                "\n\nSource: local Qwen model knowledge. "
+                "AI-generated general guidance, unverified; not current travel data."
+            )
+        return json.dumps(payload, ensure_ascii=False, indent=2)
 
     result = agent.invoke(
         {
@@ -480,9 +596,34 @@ def run_destination_agent(user_query: str) -> str:
         }
     )
 
+    # Preserve the fallback's provenance and clarification verbatim. The
+    # final model may otherwise drop the unverified-data disclosure.
+    for message in reversed(result["messages"]):
+        if getattr(message, "type", "") != "tool":
+            continue
+        try:
+            payload = json.loads(message.content)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(payload, dict) and payload.get("verified") is False and payload.get("general_guidance"):
+            return (
+                AgentResult("No verified destination profile was returned for that request.", Status.NO_DATA)
+                if structured else (
+                    payload["general_guidance"]
+                    + "\n\nSource: local Qwen model knowledge. "
+                    "AI-generated general guidance, unverified; not current travel data."
+                )
+            )
+
+    if structured:
+        return _format_destination_result(result)
     # Return only the final Destination Agent response.
     # This makes the function easy for an Orchestrator to use.
     return result["messages"][-1].content
+
+
+def answer_with_status(task: str) -> str:
+    return run_destination_agent(task, structured=True)
 
 # --------------------------------------------------------
 # LOCAL TEST

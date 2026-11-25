@@ -35,25 +35,35 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import chainlit as cl
+from chainlit.config import config
 
-from orchestrator import plan_trip
+# Keep the desktop UI in English even when Windows/browser locale is Chinese.
+config.ui.name = "Travel Agency"
+config.ui.language = "en-US"
+
+from orchestrator import ROUTE_LABELS, TripProgress, describe_route, plan_trip, prepare_request, request_intent
+from orchestrator_config import a2a_url, slot_enabled
 from ui.agent_seam import DUMMY, FAILED, LABELS, REAL, install_seam
-from ui.request_parse import describe, parse_request
+from ui.request_parse import complete_flight_request, describe, parse_request
+from local_llm import local_enabled, local_settings
+from agent_result import AgentResult, Status
 
 WELCOME = (
     "**Travel Planning Assistant**\n\n"
-    "Describe the trip you want and the coordinator will run the whole "
-    "pipeline: destination, money & customs, flights, restaurants, "
-    "activities, then budget.\n\n"
-    "Try:\n"
-    "- *Plan a week in Aruba from Boston, budget $3000*\n"
-    "- *Plan a 4 night trip to Barbados for 2 people who like snorkeling "
-    "and seafood, budget $5000*\n\n"
-    "Include the destination, where you are leaving from, and a budget -- "
-    "each message is planned on its own."
+    "Choose an agent beside the message box, or leave it on **Auto**. "
+    "If a flight or trip is missing a departure city, you can reply with that city."
 )
 
-THINKING = "Running the pipeline - each agent appears below as it finishes."
+THINKING = "Working on your request…"
+
+ROUTE_MODE = "travel_route"
+ROUTE_CHOICES = {
+    "auto": ("Sparkles", "Choose based on your request."),
+    "destination": ("MapPin", "Recommend or describe a destination."),
+    "flights": ("Plane", "Search for flights between two cities or airports."),
+    "money_customs": ("Banknote", "Look up exchange rates and local money customs."),
+    "itinerary": ("Route", "Plan a trip using the enabled agents."),
+}
 
 ERROR_MESSAGE = (
     "Sorry, something went wrong while planning that trip. Please try again, "
@@ -68,7 +78,7 @@ EMPTY_MESSAGE = (
 # How the seam's effective mode is labelled in the step header. The UI knows
 # these are labels; it does not know how the seam decides between them.
 MODE_LABEL = {
-    REAL: "live agent",
+    REAL: "local LLM agent" if local_enabled() else "live agent",
     DUMMY: "sample data",
     # An outcome, not a configurable mode -- a slot set to REAL whose agent
     # could not be reached. Labelled distinctly from "sample data" because
@@ -115,7 +125,9 @@ async def _on_agent_done(slot, effective_mode, task, reply, elapsed):
     completion.
     """
     label = LABELS.get(slot, slot.title())
-    suffix = MODE_LABEL.get(effective_mode, effective_mode)
+    suffix = _mode_label(slot, effective_mode)
+    if isinstance(reply, AgentResult) and reply.status not in (Status.OK, Status.UNAVAILABLE):
+        suffix += f", {reply.status.value.replace('_', ' ')}"
 
     # The elapsed time is shown because the mode label alone cannot be
     # trusted as evidence: `live agent` is what the slot was CONFIGURED as,
@@ -134,6 +146,12 @@ async def _on_agent_done(slot, effective_mode, task, reply, elapsed):
 AGENT_MODES = install_seam(after=_on_agent_done)
 
 
+def _mode_label(slot: str, mode: str) -> str:
+    if mode == REAL and a2a_url(slot):
+        return "A2A service"
+    return MODE_LABEL.get(mode, mode)
+
+
 def _modes_summary() -> str:
     """What each slot is CONFIGURED as -- not what it will manage to do.
 
@@ -143,20 +161,31 @@ def _modes_summary() -> str:
     """
     lines = []
     for slot, label in LABELS.items():
+        if not slot_enabled(slot):
+            continue
         mode = AGENT_MODES.get(slot, DUMMY)
-        lines.append(f"- {label}: {MODE_LABEL.get(mode, mode)}")
-    lines.append(
-        "\nConfigured, not confirmed -- a `live agent` slot still reports "
-        "**NOT CONNECTED** if it cannot be reached. Watch the per-agent steps."
-    )
+        lines.append(f"- {label}: {_mode_label(slot, mode)}")
     return "\n".join(lines)
 
 
 @cl.on_chat_start
 async def on_chat_start():
+    await cl.context.emitter.set_modes([
+        cl.Mode(
+            id=ROUTE_MODE,
+            name="Travel task",
+            options=[
+                cl.ModeOption(id=route, name=ROUTE_LABELS[route], icon=icon, description=description, default=route == "auto")
+                for route, (icon, description) in ROUTE_CHOICES.items()
+                if route in ("auto", "itinerary") or slot_enabled(route)
+            ],
+        ),
+    ])
     await cl.Message(content=WELCOME).send()
+    if local_enabled():
+        await cl.Message(content=f"**Local LLM: {local_settings()[1]}**\n\nModel inference runs on this computer. Travel data tools may still use online services. Cloud LLM fallback is disabled.").send()
     await cl.Message(
-        content="**Agents currently connected**\n\n" + _modes_summary()
+        content="**Enabled agents**\n\n" + _modes_summary()
     ).send()
 
 
@@ -167,6 +196,22 @@ async def on_message(message: cl.Message):
     if not request:
         await cl.Message(content=EMPTY_MESSAGE).send()
         return
+
+    progress = TripProgress()
+    selected_route = (message.modes or {}).get(ROUTE_MODE, "auto")
+    if not isinstance(selected_route, str) or selected_route not in ROUTE_LABELS:
+        selected_route = "auto"
+    pending = cl.user_session.get("pending_travel_request")
+    intent = request_intent(request)
+    if pending and pending[3] == selected_route and intent == "destination":
+        previous_request, field, destination_reply, _ = pending
+        completed = complete_flight_request(previous_request, field, request)
+        if completed:
+            request = completed
+            progress.destination_reply = destination_reply
+    if selected_route != "auto" or intent != "greeting":
+        cl.user_session.set("pending_travel_request", None)
+    request = prepare_request(request, selected_route)
 
     # Placeholder doubles as the loading indicator, then becomes the answer.
     reply = cl.Message(content=THINKING)
@@ -180,7 +225,7 @@ async def on_message(message: cl.Message):
 
         async with cl.Step(name="Request parsed", type="tool") as step:
             step.input = request
-            step.output = describe(parsed)
+            step.output = describe(parsed) + describe_route(request, parsed, progress, selected_route=selected_route)
 
         answer = _as_text(
             await plan_trip(
@@ -188,8 +233,14 @@ async def on_message(message: cl.Message):
                 origin_country=parsed["origin_country"],
                 destination_country=parsed["destination_country"],
                 stated_budget=parsed["stated_budget"],
+                progress=progress,
+                selected_route=selected_route,
             )
         ).strip() or EMPTY_MESSAGE
+        if progress.missing_place:
+            cl.user_session.set(
+                "pending_travel_request", (request, progress.missing_place, progress.destination_reply, selected_route)
+            )
     except Exception:
         # Never let an exception reach the browser as a crashed session.
         traceback.print_exc()
