@@ -221,7 +221,20 @@ flights_subagent = {
     "tools": [get_airport_code, search_flights],
 }
 
+def answer(task: str) -> str:
+    """Entry point for the generic server wrapper — runs the flights
+    sub-agent as a standalone DeepAgent and returns its final message."""
+    from deepagents import create_deep_agent
+    from llm_config import get_chat_model
 
+    agent = create_deep_agent(
+        model=get_chat_model("flights"),
+        tools=flights_subagent["tools"],
+        system_prompt=flights_subagent["system_prompt"],
+    )
+    result = agent.invoke({"messages": [{"role": "user", "content": task}]})
+    return result["messages"][-1].content
+  
 # ── Standalone test — run this file directly to test just this sub-agent ──
 if __name__ == "__main__":
     from deepagents import create_deep_agent
