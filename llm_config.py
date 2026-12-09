@@ -31,6 +31,7 @@ from langchain.chat_models import init_chat_model
 
 DEFAULT_MODEL = "ollama:qwen3:8b"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
+TRIAL_MODEL = "ollama:qwen2.5:0.5b"
 
 # ORCHESTRATOR_MODEL and MONEY_AGENT_MODEL were already read by their modules
 # before this file existed; keeping the names means an existing .env still works
@@ -73,9 +74,13 @@ def get_chat_model(agent: str, max_tokens: int | None = None):
             temperature=float(os.getenv("LLM_TEMPERATURE", "0")),
             reasoning=_reasoning(reasoning_setting(agent)),
         )
+        if spec == TRIAL_MODEL and max_tokens is None:
+            max_tokens = 192
         if max_tokens:
             kwargs["num_predict"] = max_tokens
     else:
+        if spec == "openrouter:openai/gpt-5.4-mini":
+            max_tokens = min(max_tokens or 1024, 1024)
         if max_tokens:
             kwargs["max_tokens"] = max_tokens
         if os.getenv("LLM_TEMPERATURE"):
@@ -90,6 +95,16 @@ def get_chat_model(agent: str, max_tokens: int | None = None):
         # The library's message already names the package to pip install; this
         # adds which setting asked for it.
         raise ImportError(f"The {agent} agent is set to {spec!r}. {exc}") from exc
+
+
+def trial_model_middleware(agent: str) -> list:
+    """Limit repeated tool calls on the small Ollama trial model."""
+    if model_spec(agent) != TRIAL_MODEL:
+        return []
+
+    from langchain.agents.middleware import ModelCallLimitMiddleware
+
+    return [ModelCallLimitMiddleware(run_limit=4, exit_behavior="error")]
 
 
 def reasoning_setting(agent: str) -> str:

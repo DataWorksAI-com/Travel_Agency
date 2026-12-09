@@ -14,12 +14,9 @@ Two implementations today:
       repo currently lives as a plain Python function, not a separately
       running service.
 
-  SlimSubagentClient -- real SLIM/A2A transport, per agntcy_app_sdk /
-      slima2a. This is a STUB: it shows the real wiring shape (based on
-      the agntcy/app-sdk and agntcy/slim-a2a-python docs), but it is NOT
-      tested here -- it needs a running SLIM node (slim_url) and each
-      subagent actually exposed as an A2A server, which is not true yet
-      for any subagent in this repo. Fill in once that's ready.
+  SlimSubagentClient -- SLIM/A2A transport (slima2a). Calls an agent
+      running as its own A2A server (a2a_server.py) through a SLIM node
+      (slim_node.py). Used for the agents named in TRAVEL_SLIM_AGENTS.
 
 Both implement the same tiny interface: `await client.call(task: str) -> str`.
 The orchestrator only ever talks to that interface -- never to a transport
@@ -78,7 +75,7 @@ class LocalFunctionClient(SubagentClient):
         self._answer_fn = answer_fn
 
     @classmethod
-    def from_dict_spec(cls, spec: dict, model):
+    def from_dict_spec(cls, spec: dict, model, *, max_model_calls: int | None = None):
         """Build a LocalFunctionClient from a plain subagent spec dict
         (Flights' current shape: {"name", "description", "system_prompt",
         "tools"}), by constructing a deep agent from it on the fly.
@@ -97,11 +94,19 @@ class LocalFunctionClient(SubagentClient):
         becomes unnecessary and Flights can be wrapped the normal way.
         """
         from deepagents import create_deep_agent
+        from langchain.agents.middleware import ModelCallLimitMiddleware
+
+        middleware = []
+        if max_model_calls is not None:
+            middleware.append(
+                ModelCallLimitMiddleware(run_limit=max_model_calls, exit_behavior="error")
+            )
 
         agent = create_deep_agent(
             model=model,
             tools=spec["tools"],
             system_prompt=spec["system_prompt"],
+            middleware=middleware,
         )
 
         def _answer(task: str) -> str:
@@ -126,33 +131,54 @@ class LocalFunctionClient(SubagentClient):
                 return await self._answer_fn(task)
             return await asyncio.to_thread(self._answer_fn, task)
         except Exception as exc:  # a transport-agnostic client never raises
-            return f"[subagent error] {exc}"
+            message = str(exc)
+            if getattr(exc, "status_code", None) == 402 or "requires more credits, or fewer max_tokens" in message:
+                message = "The model provider rejected the request because of its credit or output limit."
+            return f"[subagent error] {message}"
+
+
+# One SLIM connection per process, shared by every SlimSubagentClient.
+# slim_bindings initializes a single global service, so connecting once per
+# agent would fail on the second one.
+_slim_connection = None
+_slim_lock: asyncio.Lock | None = None
+
+
+async def _get_slim_connection(slim_url: str, secret: str):
+    """(local_app, conn_id) for this process, connecting on first use."""
+    global _slim_connection, _slim_lock
+    if _slim_lock is None:
+        _slim_lock = asyncio.Lock()
+    async with _slim_lock:
+        if _slim_connection is None:
+            from slima2a import setup_slim_client
+
+            # A unique name per process, so the UI and a command-line run can
+            # both be connected at once without taking each other's replies.
+            _, local_app, _, conn_id = await asyncio.wait_for(
+                setup_slim_client(
+                    namespace="agntcy", group="travel", name=f"orchestrator-{os.getpid()}",
+                    slim_url=slim_url, secret=secret,
+                ),
+                timeout=SLIM_CONNECT_TIMEOUT,
+            )
+            _slim_connection = (local_app, conn_id)
+        return _slim_connection
+
+
+SLIM_CONNECT_TIMEOUT = float(os.getenv("SLIM_CONNECT_TIMEOUT", "15"))
+# A real agent on a local model can take minutes; this only stops a call to an
+# agent that is not running from waiting forever.
+SLIM_CALL_TIMEOUT = float(os.getenv("SLIM_CALL_TIMEOUT", "900"))
 
 
 class SlimSubagentClient(SubagentClient):
-    """STUB -- real SLIM/A2A transport. Not wired to a live subagent yet.
+    """Calls one agent running as its own A2A server (a2a_server.py) over SLIM.
 
-    Based on the agntcy_app_sdk / slima2a client pattern:
-
-        from a2a.client import ClientFactory, minimal_agent_card
-        from a2a.types import Message, Part, Role, TextPart
-        from slima2a import setup_slim_client
-        from slima2a.client_transport import (
-            ClientConfig as SRPCClientConfig,
-            SRPCTransport,
-            slimrpc_channel_factory,
-        )
-
-    This needs, at minimum:
-      - a running SLIM node (`slim_url`, e.g. http://localhost:46357)
-      - the target subagent actually running as its own A2A server,
-        registered under `identity` (e.g. "agntcy/travel/flights-agent")
-      - a shared secret both sides agree on
-
-    None of that infrastructure exists for this project yet -- every
-    subagent is still a plain Python function in the same repo (see
-    LocalFunctionClient above). Fill this in once/if the group actually
-    stands subagents up as separate services.
+    Needs a SLIM node at `slim_url` (slim_node.py), the agent served under
+    `identity` (e.g. "agntcy/travel/flights"), and the same shared secret
+    (32+ characters) on both sides. Chosen per agent by TRAVEL_SLIM_AGENTS in
+    orchestrator_config.py.
     """
 
     def __init__(self, identity: str, slim_url: str, shared_secret: str):
@@ -164,50 +190,43 @@ class SlimSubagentClient(SubagentClient):
     async def _ensure_client(self):
         if self._client is not None:
             return self._client
+        if len(self.shared_secret) < 32:
+            raise RuntimeError("SLIM_SHARED_SECRET must be set to the same 32+ character value as the agent's.")
 
-        # --- real wiring, per agntcy_app_sdk docs -- UNTESTED, fill in ---
-        # from a2a.client import ClientFactory, minimal_agent_card
-        # from slima2a import setup_slim_client
-        # from slima2a.client_transport import (
-        #     ClientConfig as SRPCClientConfig,
-        #     SRPCTransport,
-        #     slimrpc_channel_factory,
-        # )
-        #
-        # service, slim_app, local_name, conn_id = await setup_slim_client(
-        #     namespace="agntcy",
-        #     group="travel",
-        #     name="orchestrator",
-        #     slim_url=self.slim_url,
-        # )
-        # config = SRPCClientConfig(
-        #     supported_transports=["slimrpc"],
-        #     slimrpc_channel_factory=slimrpc_channel_factory(slim_app, conn_id),
-        # )
-        # client_factory = ClientFactory(config)
-        # client_factory.register("slimrpc", SRPCTransport.create)
-        # card = minimal_agent_card(self.identity, ["slimrpc"])
-        # self._client = client_factory.create(card=card)
+        from a2a.client import minimal_agent_card
+        from slima2a.client_transport import ClientConfig, MultiAgentClientFactory, slimrpc_channel_factory
 
-        raise NotImplementedError(
-            "SlimSubagentClient is a design stub -- no SLIM node or A2A "
-            "server exists for this subagent yet. Use LocalFunctionClient "
-            "until the group actually deploys subagents as separate "
-            "services."
+        try:
+            local_app, conn_id = await _get_slim_connection(self.slim_url, self.shared_secret)
+        except asyncio.TimeoutError:
+            raise RuntimeError(f"no SLIM node answered at {self.slim_url}. Start it with: python slim_node.py") from None
+        config = ClientConfig(
+            supported_protocol_bindings=["slimrpc"],
+            streaming=False,
+            slimrpc_channel_factory=slimrpc_channel_factory(local_app, conn_id),
         )
+        card = minimal_agent_card(self.identity, ["slimrpc"])
+        self._client = MultiAgentClientFactory(config).create(card=card)
+        return self._client
+
+    async def _send(self, task: str) -> str:
+        from a2a.helpers import get_stream_response_text, new_text_message
+        from a2a.types.a2a_pb2 import Role, SendMessageRequest
+
+        client = await self._ensure_client()
+        request = SendMessageRequest(message=new_text_message(task, role=Role.ROLE_USER))
+        texts = []
+        async for response in client.send_message(request=request):
+            text = get_stream_response_text(response)
+            if text:
+                texts.append(text)
+        return "\n".join(texts) or "[subagent error] the agent sent back an empty reply."
 
     async def call(self, task: str) -> str:
         try:
-            client = await self._ensure_client()
-            # --- real send, per agntcy_app_sdk docs -- UNTESTED, fill in ---
-            # from a2a.types import Message, Part, Role, TextPart
-            # request = Message(
-            #     role=Role.user,
-            #     message_id="msg-001",
-            #     parts=[Part(root=TextPart(text=task))],
-            # )
-            # async for event in client.send_message(request):
-            #     ...  # extract final text from the event stream
-            raise NotImplementedError
+            return await asyncio.wait_for(self._send(task), timeout=SLIM_CALL_TIMEOUT)
+        except asyncio.TimeoutError:
+            return (f"[subagent unreachable over SLIM] {self.identity} did not answer within "
+                    f"{SLIM_CALL_TIMEOUT:.0f}s. Is it running? python a2a_server.py {self.identity.rsplit('/', 1)[-1]}")
         except Exception as exc:
             return f"[subagent unreachable over SLIM] {exc}"

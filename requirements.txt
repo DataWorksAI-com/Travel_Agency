@@ -11,4 +11,5 @@ langchain-openrouter==0.2.7
 pydantic<2.13  # openrouter (via langchain-openrouter) requires <2.13
 python-dotenv==1.2.2
 requests
+slima2a==0.9.4  # SLIM/A2A transport (slim_node.py, a2a_server.py); pulls in a2a-sdk and slim-bindings
 truststore

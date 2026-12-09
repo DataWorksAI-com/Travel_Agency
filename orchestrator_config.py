@@ -9,6 +9,7 @@ correspond to open decisions in ORCHESTRATOR_DESIGN.md -- resolve those,
 then update this file, not orchestrator.py.
 """
 
+import os
 import sys
 from pathlib import Path
 
@@ -39,12 +40,16 @@ def _build_flights_client() -> LocalFunctionClient:
     # to override). Likewise the output ceiling,
     # subagent_client.DEFAULT_MAX_TOKENS, rather than each agent capping itself.
     from flights_agent import flights_subagent
-    from llm_config import get_chat_model
+    from llm_config import TRIAL_MODEL, get_chat_model, model_spec
+
+    max_tokens = flights_subagent.get("max_tokens", DEFAULT_MAX_TOKENS)
+    small_local_model = model_spec("flights") == TRIAL_MODEL
     return LocalFunctionClient.from_dict_spec(
         flights_subagent,
         model=get_chat_model(
-            "flights", max_tokens=flights_subagent.get("max_tokens", DEFAULT_MAX_TOKENS)
+            "flights", max_tokens=min(max_tokens, 256) if small_local_model else max_tokens
         ),
+        max_model_calls=5 if small_local_model else None,
     )
 
     # once aligned:
@@ -111,12 +116,42 @@ _BUILDERS = {
 
 _clients_cache = {}
 
+# SLIM/A2A: agents named in TRAVEL_SLIM_AGENTS (comma-separated, e.g.
+# "flights" or "flights,destination") are reached over SLIM as separate A2A
+# servers (a2a_server.py), registered as <namespace>/<group>/<agent>. Every
+# other agent stays an in-process call.
+SLIM_NAMESPACE = "agntcy"
+SLIM_GROUP = "travel"
+
+
+def slim_agents() -> set[str]:
+    raw = os.getenv("TRAVEL_SLIM_AGENTS", "")
+    return {part.strip() for part in raw.split(",") if part.strip()}
+
+
+def build_local_client(name: str) -> LocalFunctionClient:
+    """The in-process client for one agent, whatever TRAVEL_SLIM_AGENTS says.
+    a2a_server.py serves this, so a served agent never calls itself over SLIM."""
+    return _BUILDERS[name]()
+
+
+def _build_client(name: str):
+    if name in slim_agents():
+        from subagent_client import SlimSubagentClient
+
+        return SlimSubagentClient(
+            identity=f"{SLIM_NAMESPACE}/{SLIM_GROUP}/{name}",
+            slim_url=os.getenv("SLIM_URL", "http://localhost:46357"),
+            shared_secret=os.getenv("SLIM_SHARED_SECRET", ""),
+        )
+    return build_local_client(name)
+
 
 def get_client(name: str) -> LocalFunctionClient:
     """Get (and lazily build) the client for one subagent by name."""
     if name not in _clients_cache:
         try:
-            _clients_cache[name] = _BUILDERS[name]()
+            _clients_cache[name] = _build_client(name)
         except Exception as exc:
             # Wrap the *build* failure the same way SubagentClient.call
             # wraps a *call* failure, so a broken/missing subagent import

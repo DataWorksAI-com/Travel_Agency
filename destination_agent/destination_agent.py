@@ -3,7 +3,7 @@ import unicodedata
 from dotenv import load_dotenv
 from deepagents import create_deep_agent
 from langchain_core.tools import tool
-from llm_config import get_chat_model
+from llm_config import get_chat_model, trial_model_middleware
 from destination_agent.geoapify_data import get_or_build_destination_profile
 from destination_data.resolve_place import resolve_place
 from destination_data.climate import MONTH_NAMES, get_climate
@@ -261,6 +261,11 @@ def search_destinations(
     """
     Retrieve candidate destinations from the shared RAG
     and enrich them with Geoapify travel features.
+
+    Args:
+        preferences: Travel preferences stated by the traveler, such as
+            ["beaches", "snorkeling", "warm weather"]. Pass each preference
+            as a separate string in the list.
     """
 
     # STEP 1: RETRIEVE CANDIDATES FROM THE SHARED RAG
@@ -382,12 +387,17 @@ model = get_chat_model("destination")
 
 agent = create_deep_agent(
     model=model,
+    middleware=trial_model_middleware("destination"),
     tools=[
     get_destination_info,
     search_destinations
     ],
     system_prompt="""
     You are a Destination Expert Agent in a multi-agent travel planning system.
+    Write your user-facing reply in the language of the traveler's request.
+    Use English for English requests or when the language is unclear.
+    For an English request with no location or preferences, ask:
+    "Which destination would you like to learn about?"
 
     Your job is to:
     1. Provide grounded information about a named destination.
@@ -407,7 +417,10 @@ agent = create_deep_agent(
 
     CASE 2 - Destination recommendation
     If the user provides travel preferences but does not name a selected destination:
-    1. Use search_destinations to retrieve candidate destinations.
+    1. Extract the stated preferences and call search_destinations with a list of strings.
+       For "I want beaches and snorkeling", call search_destinations with
+       {"preferences": ["beaches", "snorkeling"]}. If no preferences are stated,
+       ask what the traveler likes, such as beaches, food, or museums.
     2. Compare candidates using:
     - the user's stated preferences
     - the RAG description
@@ -458,6 +471,8 @@ agent = create_deep_agent(
     - Only this value should be treated as the downstream handoff destination.
 
     OUTPUT FORMAT
+    Keep the final reply in the traveler's language. Keep the field labels
+    below as written so the other agents can read the selected destination.
     CASE 1:
     Destination: <destination name>
     Travel Features: <available features>

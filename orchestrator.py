@@ -26,6 +26,7 @@ import sys
 import os
 
 from orchestrator_config import get_client
+from ui.request_parse import has_departure_date, parse_request
 
 # The only slot names that may reach get_client. Worth a guard now that a model
 # picks them: orchestrator_config.get_client swallows its own KeyError, so an
@@ -69,6 +70,22 @@ async def _call_money_customs_context(origin_country: str, destination_country: 
 async def _run_destination(task: str) -> str:
     client = get_client("destination")
     return await client.call(task)
+
+
+async def _run_trip_destination(task: str, destination_place: str) -> str:
+    if not destination_place:
+        return await _run_destination(task)
+    question = (
+        f"Tell me about {destination_place}. "
+        "Include attractions and the best months to visit if available."
+    )
+    reply = await _run_destination(
+        f"{question}\n\n{destination_place} is the confirmed destination. "
+        f"Use this trip context only for sightseeing preferences: {task}"
+    )
+    if "which destination" in reply.casefold() and "?" in reply:
+        return await _run_destination(question)
+    return reply
 
 
 async def _run_parallel_subagents(task: str, money_context: str) -> dict:
@@ -121,6 +138,8 @@ async def plan_trip(
     origin_country: str = "",
     destination_country: str = "",
     stated_budget: str = "",
+    *,
+    destination_only: bool = False,
 ) -> str:
     """Top-level entry point: one user request in, one assembled itinerary out.
 
@@ -134,6 +153,9 @@ async def plan_trip(
     Both are kept: the deterministic path is the control condition the agent is
     measured against, not merely a fallback.
     """
+    if destination_only:
+        return f"=== Destination ===\n{await _run_destination(task)}\n"
+
     if os.getenv("TRAVEL_UI_ORCHESTRATOR", "deterministic").strip().lower() == "agent":
         # Deferred so the deterministic path never imports deepagents or a model
         # client -- that is what keeps it offline, keyless and free to test.
@@ -163,13 +185,18 @@ async def _plan_trip_fixed(
         money_context = await _call_money_customs_context(origin_country, destination_country)
         print(f"\n[DEBUG] Money & Customs said: {money_context}\n")
 
-
-    destination_result = await _run_destination(task)
+    parsed = parse_request(task)
+    destination_result = await _run_trip_destination(task, parsed["_destination_place"])
 
     # Same condition as Money & Customs: without both, the Flights model
     # invented an origin or answered the question itself.
     if origin_country and destination_country:
-        parallel_results = await _run_parallel_subagents(task, money_context)
+        if has_departure_date(task):
+            parallel_results = await _run_parallel_subagents(task, money_context)
+        else:
+            origin = parsed["_origin_place"] or origin_country
+            destination = parsed["_destination_place"] or destination_country
+            parallel_results = {"flights": f"What date or month would you like to fly from {origin} to {destination}?"}
     else:
         parallel_results = {"flights": "No flight search made: a departure city and a destination are both needed."}
 

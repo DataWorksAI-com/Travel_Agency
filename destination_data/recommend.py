@@ -24,6 +24,7 @@ truststore.inject_into_ssl()
 import hashlib
 import json
 import os
+import unicodedata
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CORPUS_PATH = os.path.join(BASE_DIR, "destinations.json")
@@ -132,6 +133,25 @@ def _load_corpus():
         return None, {"error": "Destination corpus had no entries with the required fields."}
 
     return usable, None
+
+
+def known_destination_name(text: str) -> str | None:
+    """Match a standalone place name against the local destination corpus."""
+    def key(name: str) -> str:
+        decomposed = unicodedata.normalize("NFKD", name.casefold())
+        return "".join(
+            char for char in decomposed
+            if not unicodedata.combining(char) and not char.isspace() and char not in "-.'’"
+        )
+
+    query = text.strip().rstrip("?!。？！").strip()
+    if not query or len(query) > 60:
+        return None
+    if query == "香港":
+        query = "Hong Kong"
+    query_key = key(query)
+    entries, _ = _load_corpus()
+    return next((entry["name"] for entry in entries or [] if key(entry["name"]) == query_key), None)
 
 
 def _entry_metadata(entry):

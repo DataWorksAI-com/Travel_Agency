@@ -41,7 +41,7 @@ import chainlit as cl
 from llm_config import check_local_llm
 from orchestrator import plan_trip
 from ui.agent_seam import DUMMY, FAILED, LABELS, REAL, install_seam
-from ui.request_parse import describe, parse_request
+from ui.request_parse import describe, has_departure_date, parse_request
 
 WELCOME = (
     "**Travel Planning Assistant**\n\n"
@@ -189,6 +189,12 @@ async def on_message(message: cl.Message):
         # (orchestrator.py:146-151), so the request is split here and the
         # split is shown, not hidden -- a bad parse should look like one.
         parsed = parse_request(request)
+        pending = cl.user_session.get("pending_flight_request")
+        if pending and has_departure_date(request) and not (
+            parsed["_origin_place"] or parsed["_destination_place"]
+        ):
+            request = f"{pending.rstrip('.')}, departure date: {request}"
+            parsed = parse_request(request)
 
         async with cl.Step(name="Request parsed", type="tool") as step:
             step.input = request
@@ -200,8 +206,14 @@ async def on_message(message: cl.Message):
                 origin_country=parsed["origin_country"],
                 destination_country=parsed["destination_country"],
                 stated_budget=parsed["stated_budget"],
+                destination_only=parsed["_destination_only"],
             )
         ).strip() or EMPTY_MESSAGE
+        if parsed["_origin_place"] and parsed["_destination_place"]:
+            cl.user_session.set(
+                "pending_flight_request",
+                None if has_departure_date(request) else request,
+            )
     except Exception:
         # Never let an exception reach the browser as a crashed session.
         traceback.print_exc()

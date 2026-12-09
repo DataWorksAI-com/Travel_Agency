@@ -15,7 +15,7 @@ anyway (same policy as Budget and Restaurants).
 
 from deepagents import create_deep_agent
 
-from llm_config import get_chat_model
+from llm_config import get_chat_model, trial_model_middleware
 from money_tools import get_exchange_rate, search_money_customs, get_income_context, get_comparative_context
 
 
@@ -90,6 +90,7 @@ def build_agent():
         llm = get_chat_model("money_customs")
         _AGENT = create_deep_agent(
             model=llm,
+            middleware=trial_model_middleware("money_customs"),
             tools=[get_exchange_rate, search_money_customs, get_income_context, get_comparative_context],
             system_prompt=SYSTEM_PROMPT,
         )
