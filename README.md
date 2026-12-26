@@ -591,6 +591,12 @@ RUNNING_THE_UI.md
 
 ---
 
+## Deploying agents on Linodes
+
+See [`deploy/DEPLOYMENT_GUIDE.md`](deploy/DEPLOYMENT_GUIDE.md) for the SSH-tunnel setup: one Linode per agent, with the Orchestrator on your laptop.
+
+---
+
 ## Failure Handling
 
 The system is designed to degrade gracefully when an individual agent is unavailable. Instead of crashing the entire workflow, the Orchestrator can preserve the available agent results and surface the unavailable component clearly.
